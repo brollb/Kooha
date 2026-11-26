@@ -113,6 +113,41 @@ mod imp {
             obj.update_title_label();
             obj.update_subtitle_label();
             obj.update_forget_video_sources_action();
+
+            // Headless testing hook: when KOOHA_AUTORECORD is set to a delay
+            // in seconds, automatically start recording after that delay,
+            // and stop again after KOOHA_REC_DURATION seconds (default 10).
+            if let Some(delay) = std::env::var("KOOHA_AUTORECORD")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                let duration = std::env::var("KOOHA_REC_DURATION")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(10);
+                glib::timeout_add_seconds_local_once(
+                    delay as u32,
+                    clone!(
+                        #[weak]
+                        obj,
+                        move || {
+                            tracing::info!("KOOHA_AUTORECORD: starting recording");
+                            gtk::prelude::WidgetExt::activate_action(&obj, "win.toggle-record", None);
+                            glib::timeout_add_seconds_local_once(
+                                duration as u32,
+                                clone!(
+                                    #[weak]
+                                    obj,
+                                    move || {
+                                        tracing::info!("KOOHA_AUTORECORD: stopping recording");
+                                        gtk::prelude::WidgetExt::activate_action(&obj, "win.toggle-record", None);
+                                    }
+                                ),
+                            );
+                        }
+                    ),
+                );
+            }
         }
     }
 
