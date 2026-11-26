@@ -34,6 +34,30 @@ use crate::{
 
 const DURATION_UPDATE_INTERVAL: Duration = Duration::from_millis(200);
 
+/// How long to wait after `stop` for muxer progress before considering
+/// the EOS drain stalled (see `stop`).
+const EOS_STALLED_TIMEOUT_SECS: u64 = 2;
+/// How long to wait for the pipeline EOS before forcing muxer
+/// finalization even while the drain appears healthy (see `stop`). Must
+/// generously cover the normal drain: the audio branch alone carries 2s
+/// of audiomixer latency, plus encoder backlog.
+const EOS_FALLBACK_TIMEOUT_SECS: u64 = 8;
+/// How long to wait for the muxer to finalize after a forced EOS before
+/// tearing the pipeline down.
+const EOS_TEARDOWN_TIMEOUT_SECS: u64 = 3;
+
+/// Returns the current size of a file, or `None` if it cannot be
+/// determined.
+fn file_size(file: &gio::File) -> Option<u64> {
+    file.query_info(
+        gio::FILE_ATTRIBUTE_STANDARD_SIZE,
+        gio::FileQueryInfoFlags::NONE,
+        gio::Cancellable::NONE,
+    )
+    .ok()
+    .map(|info| info.size() as u64)
+}
+
 #[derive(Debug)]
 pub struct NoProfileError;
 
@@ -91,6 +115,8 @@ mod imp {
         pub(super) duration_source_id: RefCell<Option<glib::SourceId>>,
         pub(super) pipeline: OnceCell<gst::Pipeline>,
         pub(super) bus_watch_guard: RefCell<Option<BusWatchGuard>>,
+
+        pub(super) eos_teardown_scheduled: Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -334,6 +360,56 @@ impl Recording {
         // FIXME Maybe it is needed to verify if we received the same
         // eos event by checking its seqnum in the bus?
         pipeline.send_event(gst::event::Eos::new());
+
+        // Fallback for live sources that never produce another buffer:
+        // GstBaseSrc handles EOS asynchronously — the source's streaming
+        // task must run one more iteration to push EOS downstream. When a
+        // source is blocked in `create()` waiting for buffers that never
+        // come (e.g. pipewiresrc on a damage-driven portal stream showing
+        // a static screen, or a session that delivered zero frames), the
+        // EOS stays pending forever and the muxer never finalizes,
+        // leaving the recording stuck in the `Flushing` state. Detect a
+        // stalled muxer early via output file growth, and in any case
+        // force finalization after a grace period; as a last resort, tear
+        // the pipeline down and keep whatever was written.
+        let file_size_at_stop = file_size(self.file());
+        glib::timeout_add_local_once(
+            Duration::from_secs(EOS_STALLED_TIMEOUT_SECS),
+            clone!(
+                #[weak(rename_to = obj)]
+                self,
+                move || {
+                    if !matches!(obj.state(), RecordingState::Flushing { .. }) {
+                        return;
+                    }
+                    if file_size(obj.file()) != file_size_at_stop {
+                        // The muxer is still receiving data; the normal EOS
+                        // drain is making progress.
+                        return;
+                    }
+                    tracing::warn!(
+                        "Muxer made no progress since stop; forcing finalization"
+                    );
+                    obj.force_finalize_muxer();
+                    obj.schedule_eos_teardown();
+                }
+            ),
+        );
+        glib::timeout_add_local_once(
+            Duration::from_secs(EOS_FALLBACK_TIMEOUT_SECS),
+            clone!(
+                #[weak(rename_to = obj)]
+                self,
+                move || {
+                    if !matches!(obj.state(), RecordingState::Flushing { .. }) {
+                        return;
+                    }
+                    tracing::warn!("Eos not received in time; forcing muxer finalization");
+                    obj.force_finalize_muxer();
+                    obj.schedule_eos_teardown();
+                }
+            ),
+        );
     }
 
     pub fn cancel(&self) {
@@ -407,6 +483,78 @@ impl Recording {
             .pipeline
             .get()
             .expect("pipeline not set, make sure to start recording first")
+    }
+
+    /// Sends EOS directly to the sink pads of the pipeline's muxer,
+    /// forcing it to finalize the file without waiting for the upstream
+    /// branches to go EOS (they may be blocked in a live source).
+    fn force_finalize_muxer(&self) {
+        let muxer = self
+            .pipeline()
+            .iterate_recurse()
+            .into_iter()
+            .flatten()
+            .find(|element| {
+                element
+                    .factory()
+                    .is_some_and(|factory| factory.name().contains("mux"))
+            });
+
+        let Some(muxer) = muxer else {
+            tracing::warn!("No muxer element found to force finalization");
+            return;
+        };
+
+        tracing::debug!(muxer = %muxer.name(), "Sending eos event to muxer sink pads");
+        for pad in muxer.iterate_sink_pads().into_iter().flatten() {
+            pad.send_event(gst::event::Eos::new());
+        }
+    }
+
+    /// Schedules the last-resort pipeline teardown, used when the muxer
+    /// still hasn't finalized after a forced EOS (see `stop`).
+    fn schedule_eos_teardown(&self) {
+        if self.imp().eos_teardown_scheduled.replace(true) {
+            return;
+        }
+
+        glib::timeout_add_local_once(
+            Duration::from_secs(EOS_TEARDOWN_TIMEOUT_SECS),
+            clone!(
+                #[weak(rename_to = obj)]
+                self,
+                move || {
+                    if !matches!(obj.state(), RecordingState::Flushing { .. }) {
+                        return;
+                    }
+
+                    tracing::error!("Forced muxer finalization failed; tearing down pipeline");
+                    obj.teardown_after_eos_failure();
+                }
+            ),
+        );
+    }
+
+    /// Tears down the pipeline after a failed EOS, finishing the recording
+    /// with whatever the muxer managed to write. Mirrors the tail of the
+    /// bus EOS handler, minus the trailer the muxer never wrote.
+    fn teardown_after_eos_failure(&self) {
+        let imp = self.imp();
+
+        self.update_duration();
+        let duration = self.duration();
+
+        if let Err(err) = self.pipeline().set_state(gst::State::Null) {
+            tracing::error!("Failed to stop pipeline on eos teardown: {:?}", err);
+        }
+
+        self.close_session();
+
+        if let Some(source_id) = imp.duration_source_id.take() {
+            source_id.remove();
+        }
+
+        self.set_finished(Ok((self.file().clone(), duration)));
     }
 
     fn set_finished(&self, res: Result<(gio::File, gst::ClockTime)>) {
